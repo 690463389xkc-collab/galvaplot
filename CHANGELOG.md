@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 (2026-12-01)
+
+- Fix: the cycle fields (充放电曲线, 电压–时间, dQ/dV) silently kept only the first 30 cycles, so e.g. "1-48" stopped at cycle 30 with nothing said. All cycles asked for are now drawn (cycle numbers above 100000 are ignored as typos). Cycles that none of the loaded cells has are left out and named under the figure ("所有电池都没有这些圈：第 41–48 圈"), so colours and the legend run up to the last cycle that has data.
+
 ## 0.4.0 (2026-11-22)
 
 - Voltage vs time for chosen cycles: a "圈数" field on the 电压–时间 tab (empty = whole test, as before). "时间起点" sets the time axis: each cycle from zero (cycles overlaid for comparison), joined from the first chosen cycle, or test time. New arrangement "每圈一个子图" (one panel per cycle, cells compared). A cycle includes its rest steps.

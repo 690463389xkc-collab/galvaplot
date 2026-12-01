@@ -324,6 +324,9 @@ class TestText(unittest.TestCase):
     def test_parse_cycles(self):
         self.assertEqual(F.parse_cycles("1, 2，5-7;10"), [1, 2, 5, 6, 7, 10])
         self.assertEqual(F.parse_cycles("abc"), [])
+        self.assertEqual(F.parse_cycles("1-48"), list(range(1, 49)))        # no 30-cycle limit any more
+        self.assertEqual(len(F.parse_cycles("1-999999999")), F.MAX_CYCLE)  # typo guard
+        self.assertEqual(F.cycle_ranges([9, 1, 2, 3, 7, 10]), "1–3、7、9–10")
 
 
 class TestFigures(Tmp):
@@ -367,7 +370,19 @@ class TestFigures(Tmp):
             self.assertIn(b"/FontType %d" % want, eps)
             self.assertNotIn(b"/FontType %d" % (45 - want), eps)
         r = F.build("profiles", self.series, dict(p_cycles="999"))
-        self.assertTrue(any("没有数据" in n for n in r.notes))
+        self.assertTrue(any("没有这些圈" in n and "999" in n for n in r.notes))
+
+    def test_more_than_30_cycles(self):
+        # asked 1-48: every cycle a cell has is drawn (used to stop at 30 without a word)
+        ser = self.series[:1]
+        n = max(st.cycle for st in ser[0].cell.steps)
+        for kind, key in (("profiles", "p"), ("dqdv", "d"), ("vt", "t")):
+            with self.subTest(kind=kind):
+                r = F.build(kind, ser, {f"{key}_cycles": f"1-{n + 18}", f"{key}_arrange": "all" if key != "t" else "overlay",
+                                        f"{key}_show": "discharge", "legend": "below"})
+                got = {int(c[0].split("cycle ")[1].split()[0]) for c in r.panels[0]["curves"] if "cycle " in c[0]}
+                self.assertEqual(max(got), n)
+                self.assertTrue(any(f"第 {n + 1}–{n + 18} 圈" in x for x in r.notes), r.notes)
 
     def test_all_cycles_all_cells_in_one_panel(self):
         ser = self.series
@@ -429,7 +444,7 @@ class TestFigures(Tmp):
         self.assertEqual(len(r.panels), 1)
         self.assertTrue(any("圈数" in n for n in r.notes))
         r = F.build("vt", ser, dict(t_cycles="2, 999"))
-        self.assertTrue(any("没有数据" in n and "999" in n for n in r.notes))
+        self.assertTrue(any("没有这些圈" in n and "999" in n for n in r.notes))
         self.assertEqual(len(r.panels[0]["curves"]), len(ser))
         r = F.build("vt", ser, dict(t_cycles="1, 2, 999", legend="below"))      # no legend entry for 999
         texts = [t.get_text() for lg in r.fig.legends for t in lg.get_texts()]

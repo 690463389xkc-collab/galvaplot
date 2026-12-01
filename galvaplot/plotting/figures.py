@@ -105,8 +105,11 @@ def T(opts, en, zh):
     return zh if opts.get("lang") == "zh" else en
 
 
+MAX_CYCLE = 100000      # guard against typos such as "1-999999999"; far beyond any real test
+
+
 def parse_cycles(text) -> list:
-    """'1, 2, 5-7' -> [1, 2, 5, 6, 7]"""
+    """'1, 2, 5-7' -> [1, 2, 5, 6, 7] (no limit on how many; cycle numbers above MAX_CYCLE ignored)"""
     out = []
     for part in re.split(r"[,，;；\s]+", str(text or "").strip()):
         if not part:
@@ -114,15 +117,37 @@ def parse_cycles(text) -> list:
         m = re.match(r"^(\d+)\s*[-–~～]\s*(\d+)$", part)
         if m:
             a, b = int(m.group(1)), int(m.group(2))
-            out.extend(range(min(a, b), max(a, b) + 1))
-        elif part.isdigit():
+            a, b = min(a, b), min(max(a, b), MAX_CYCLE)
+            out.extend(range(a, b + 1))
+        elif part.isdigit() and int(part) <= MAX_CYCLE:
             out.append(int(part))
     seen, res = set(), []
     for c in out:
         if c not in seen:
             seen.add(c)
             res.append(c)
-    return res[:30]
+    return res
+
+
+def cycle_ranges(cs) -> str:
+    """[1, 2, 3, 7, 9, 10] -> '1–3、7、9–10'"""
+    cs, out, i = sorted(cs), [], 0
+    while i < len(cs):
+        j = i
+        while j + 1 < len(cs) and cs[j + 1] == cs[j] + 1:
+            j += 1
+        out.append(str(cs[i]) if i == j else f"{cs[i]}–{cs[j]}")
+        i = j + 1
+    return "、".join(out)
+
+
+def keep_cycles_with_data(cycles, cells, notes):
+    """Drop the asked-for cycles that no loaded cell has, with one note for them."""
+    have = {st.cycle for c in cells for st in c.steps if st.stop > st.start}
+    absent = [c for c in cycles if c not in have]
+    if absent:
+        notes.append(f"所有电池都没有这些圈：第 {cycle_ranges(absent)} 圈")
+    return [c for c in cycles if c in have]
 
 
 def cycle_title(opts, c):
@@ -458,6 +483,7 @@ def fig_profiles(series, opts):
         else:
             facs[id(s)] = f
     use = [s for s in series if id(s) in facs]
+    cycles = keep_cycles_with_data(cycles, [s.cell for s in use], notes)
     by_cell = opts["p_arrange"] == "by_cell"
     overlay = opts["p_arrange"] == "all"
     if overlay:
@@ -662,6 +688,12 @@ def _cycles_name(cs):
 def fig_vt(series, opts):
     notes, panels = [], []
     cycles = parse_cycles(opts.get("t_cycles"))
+    if cycles:                     # empty here would mean "whole test", so only drop cycles if some remain
+        absent_note = []
+        kept = keep_cycles_with_data(cycles, [s.cell for s in series], absent_note)
+        if kept:
+            cycles = kept
+            notes += absent_note
     zero = opts.get("t_zero", "cycle") if cycles else "test"
     if zero not in T_ZERO:
         zero = "cycle"
@@ -803,6 +835,7 @@ def fig_dqdv(series, opts):
         else:
             facs[id(s)] = f
     use = [s for s in series if id(s) in facs]
+    cycles = keep_cycles_with_data(cycles, [s.cell for s in use], notes)
     by_cell = opts["d_arrange"] == "by_cell"
     overlay = opts["d_arrange"] == "all"
     if overlay:
