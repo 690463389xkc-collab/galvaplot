@@ -15,7 +15,7 @@ import sys
 import sysconfig
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOP = ["numpy", "matplotlib", "PySide6-Essentials", "openpyxl", "xlrd"]
+TOP = ["numpy", "matplotlib", "PySide6-Essentials", "openpyxl", "xlrd", "originpro"]   # originpro: Windows only
 QT_DISTS = {"pyside6-essentials", "shiboken6"}
 LICENSE_RE = re.compile(r"(^|/)(licen[cs]e|copying|notice)[^/]*$", re.I)
 

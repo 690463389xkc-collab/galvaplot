@@ -85,6 +85,31 @@ MAX_PANELS = 12
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
 
+
+def line_style(ln) -> dict:
+    """What a drawn matplotlib line looks like, for re-drawing it elsewhere (Origin export)."""
+    if ln is None:
+        return None
+    from matplotlib.colors import to_hex
+    ls = ln.get_linestyle()
+    marker = ln.get_marker()
+    has_marker = marker not in (None, "", "None", "none", " ")
+    return {"color": to_hex(ln.get_color()),
+            "ls": {"-": "-", "--": "--", ":": ":", "-.": "-."}.get(ls, "none" if ls in ("None", "none", " ", "") else "-"),
+            "lw": float(ln.get_linewidth()),
+            "marker": "o" if has_marker else "",
+            "ms": float(ln.get_markersize()) if has_marker else 0.0,
+            "filled": bool(has_marker and to_hex(ln.get_markerfacecolor()) == to_hex(ln.get_color()))}
+
+
+def _rec(pdata, ln, name, x, y):
+    """Record one curve of a panel (data for copy / export) and how it was drawn."""
+    if isinstance(ln, list):
+        ln = ln[0] if ln else None
+    pdata["curves"].append((name, x, y))
+    pdata.setdefault("styles", []).append(line_style(ln))
+
+
 def select_panels(items, key, title, opts, notes):
     """Keep the sub-plots the user has switched on (opts["hidden_panels"] = keys switched off).
 
@@ -301,22 +326,53 @@ def _all_texts(fig, axes):
     return out
 
 
-def _legend_covers_data(fig, ax, legend) -> bool:
-    """True if any plotted data point lies under the legend box (after matplotlib's 'best' placement)."""
+def _curve_length_in_box(px, box) -> float:
+    """Length (pixels) of the polyline px (n x 2) inside box (Liang–Barsky clipping per segment)."""
+    if len(px) < 2:
+        return 0.0
+    p0, d = px[:-1], np.diff(px, axis=0)
+    t0, t1 = np.zeros(len(d)), np.ones(len(d))
+    for k, lo, hi in ((0, box.x0, box.x1), (1, box.y0, box.y1)):
+        dk, pk = d[:, k], p0[:, k]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ta, tb = (lo - pk) / dk, (hi - pk) / dk
+        flat = dk == 0
+        outside = flat & ((pk < lo) | (pk > hi))
+        t0 = np.where(flat, t0, np.maximum(t0, np.minimum(ta, tb)))
+        t1 = np.where(flat, t1, np.minimum(t1, np.maximum(ta, tb)))
+        t1 = np.where(outside, -1.0, t1)
+    frac = np.clip(t1 - t0, 0, None)
+    return float((frac * np.hypot(d[:, 0], d[:, 1])).sum())
+
+
+LEGEND_OVERLAP_MAX = 0.35     # curve length under the legend, as a fraction of the legend's width
+
+
+def _legend_overlap(fig, ax, legend) -> float:
+    """How much curve runs under the legend box (after matplotlib's 'best' placement), as a fraction
+    of the legend's width: 0 = free corner; a short spike or bump gives a small value, a plateau
+    running through the legend about 1 or more. A marker (cycling plots) under it counts as 1."""
     fig.canvas.draw()
     box = legend.get_window_extent(fig.canvas.get_renderer()).padded(2)
+    total = 0.0
     for line in ax.get_lines():
         if line.get_transform() != ax.transData:      # axhline etc. (reference lines) do not count
             continue
         xy = np.asarray(line.get_xydata(), float)
-        xy = xy[np.isfinite(xy).all(axis=1)]
-        if not len(xy):
+        ok = np.isfinite(xy).all(axis=1)
+        if not ok.any():
             continue
-        px = ax.transData.transform(xy)
-        inside = ((px[:, 0] >= box.x0) & (px[:, 0] <= box.x1) & (px[:, 1] >= box.y0) & (px[:, 1] <= box.y1))
-        if inside.any():
-            return True
-    return False
+        px = ax.transData.transform(xy)            # NaN stays NaN
+        markers_only = line.get_linestyle() in ("None", "none", " ", "")
+        for part in np.split(px, np.flatnonzero(~ok)):        # split at gaps (NaN): no segment across them
+            part = part[np.isfinite(part).all(axis=1)]
+            if markers_only or len(part) == 1:     # a marker is a data point: never hide one
+                inside = ((part[:, 0] >= box.x0) & (part[:, 0] <= box.x1) &
+                          (part[:, 1] >= box.y0) & (part[:, 1] <= box.y1))
+                total += float(inside.sum()) * box.width
+            else:
+                total += _curve_length_in_box(part, box)
+    return total / max(box.width, 1.0)
 
 
 def finalize(fig, axes, handles, labels, opts, n_rows=1):
@@ -338,8 +394,8 @@ def finalize(fig, axes, handles, labels, opts, n_rows=1):
     if mode == "inside":
         lg = axes[0].legend(handles, labels, loc="best", fontsize=fs_leg * 0.96, handlelength=2.6)
         _fix_cjk_math(lg.get_texts())
-        if auto and _legend_covers_data(fig, axes[0], lg):
-            lg.remove()          # no free corner: put the legend under the plot instead
+        if auto and _legend_overlap(fig, axes[0], lg) > LEGEND_OVERLAP_MAX:
+            lg.remove()          # it would hide a real stretch of curve: put the legend under the plot
             mode = "below"
 
     foot, h_foot = None, 0.0
@@ -511,8 +567,8 @@ def fig_profiles(series, opts):
                         continue
                     got = True
                     q, v = A.decimate(pr[0] * facs[id(s)], pr[1])
-                    ax.plot(q, v, color=tint(s.color, f), ls=ls, lw=opts["line_width"])
-                    pdata["curves"].append((f"{s.label} | cycle {c} {k}", pr[0] * facs[id(s)], pr[1]))
+                    ln = ax.plot(q, v, color=tint(s.color, f), ls=ls, lw=opts["line_width"])
+                    _rec(pdata, ln, f"{s.label} | cycle {c} {k}", pr[0] * facs[id(s)], pr[1])
                 if not got:
                     missing.append(f"{s.label} 第 {c} 圈")
         panels.append(pdata)
@@ -528,8 +584,8 @@ def fig_profiles(series, opts):
                     if pr is None:
                         continue
                     q, v = A.decimate(pr[0] * facs[id(s)], pr[1])
-                    ax.plot(q, v, color=col, lw=opts["line_width"], ls="-")
-                    pdata["curves"].append((f"{s.label} | cycle {c} {k}", pr[0] * facs[id(s)], pr[1]))
+                    ln = ax.plot(q, v, color=col, lw=opts["line_width"], ls="-")
+                    _rec(pdata, ln, f"{s.label} | cycle {c} {k}", pr[0] * facs[id(s)], pr[1])
                 if not any(A.profile(s.cell, c, k) is not None for k in kinds):
                     missing.append(f"{s.label} 第 {c} 圈")
             ax.set_title(rich(s.label), fontsize=13.5 * opts["font_size"] / 14)
@@ -547,8 +603,8 @@ def fig_profiles(series, opts):
                         continue
                     got = True
                     q, v = A.decimate(pr[0] * facs[id(s)], pr[1])
-                    ax.plot(q, v, **line_kw(s, opts))
-                    pdata["curves"].append((f"{s.label} | {k}", pr[0] * facs[id(s)], pr[1]))
+                    ln = ax.plot(q, v, **line_kw(s, opts))
+                    _rec(pdata, ln, f"{s.label} | {k}", pr[0] * facs[id(s)], pr[1])
                 if not got:
                     missing.append(f"{s.label} 第 {c} 圈")
             ax.set_title(cycle_title(opts, c))
@@ -629,9 +685,10 @@ def fig_cycling(series, opts):
                 if v is not None and np.isfinite(v):
                     xs.append(r["cycle"])
                     ys.append(v)
+            ln = None
             if xs:
-                ax.plot(xs, ys, **marker_kw(s, opts, len(xs)))
-            pdata["curves"].append((s.label, np.array(xs, float), np.array(ys, float)))
+                ln = ax.plot(xs, ys, **marker_kw(s, opts, len(xs)))
+            _rec(pdata, ln, s.label, np.array(xs, float), np.array(ys, float))
         if m == "CE":
             ax.axhline(100, color="black", lw=1, ls=(0, (3, 2)), zorder=0)
         ax.set_ylabel(yl)
@@ -740,8 +797,8 @@ def fig_vt(series, opts):
                 for cs, idx, t0 in pieces[id(s)]:
                     if cs == [c]:
                         xd, yd = xy(s, idx, t0, 1)
-                        ax.plot(xd, yd, **line_kw(s, opts, lw=lw))
-                        pdata["curves"].append((s.label, xd, yd))
+                        ln = ax.plot(xd, yd, **line_kw(s, opts, lw=lw))
+                        _rec(pdata, ln, s.label, xd, yd)
             ax.set_title(cycle_title(opts, c))
             panels.append(pdata)
         handles = [legend_line(s, opts) for s in use]
@@ -761,8 +818,8 @@ def fig_vt(series, opts):
                 kw["ls"] = "-"      # one cell per panel: dashes would only make it harder to read
                 if several:
                     kw["color"] = colors[cs[0]]
-                ax.plot(xd, yd, **kw)
-                pdata["curves"].append((name(s, cs), xd, yd))
+                ln = ax.plot(xd, yd, **kw)
+                _rec(pdata, ln, name(s, cs), xd, yd)
             ax.set_title(rich(s.label), fontsize=13.5 * opts["font_size"] / 14)
             panels.append(pdata)
         if several:
@@ -784,8 +841,8 @@ def fig_vt(series, opts):
                 if several:
                     ls, f = styles[cs[0]]
                     kw.update(color=tint(s.color, f), ls=ls)
-                ax.plot(xd, yd, **kw)
-                pdata["curves"].append((name(s, cs), xd, yd))
+                ln = ax.plot(xd, yd, **kw)
+                _rec(pdata, ln, name(s, cs), xd, yd)
         if title:
             ax.set_title(title)
         panels.append(pdata)
@@ -870,8 +927,8 @@ def fig_dqdv(series, opts):
                     r = curve(s, c, k)
                     if r:
                         got = True
-                        ax.plot(r[0], r[1], color=tint(s.color, f), ls=ls, lw=opts["line_width"] * 0.8)
-                        pdata["curves"].append((f"{s.label} | cycle {c} {k}", r[0], r[1]))
+                        ln = ax.plot(r[0], r[1], color=tint(s.color, f), ls=ls, lw=opts["line_width"] * 0.8)
+                        _rec(pdata, ln, f"{s.label} | cycle {c} {k}", r[0], r[1])
                 if not got:
                     missing.append(f"{s.label} 第 {c} 圈")
         panels.append(pdata)
@@ -887,8 +944,8 @@ def fig_dqdv(series, opts):
                     r = curve(s, c, k)
                     if r:
                         got = True
-                        ax.plot(r[0], r[1], color=col, lw=opts["line_width"] * 0.8)
-                        pdata["curves"].append((f"{s.label} | cycle {c} {k}", r[0], r[1]))
+                        ln = ax.plot(r[0], r[1], color=col, lw=opts["line_width"] * 0.8)
+                        _rec(pdata, ln, f"{s.label} | cycle {c} {k}", r[0], r[1])
                 if not got:
                     missing.append(f"{s.label} 第 {c} 圈")
             ax.set_title(rich(s.label), fontsize=13.5 * opts["font_size"] / 14)
@@ -904,8 +961,8 @@ def fig_dqdv(series, opts):
                     r = curve(s, c, k)
                     if r:
                         got = True
-                        ax.plot(r[0], r[1], **line_kw(s, opts, lw=opts["line_width"] * 0.8))
-                        pdata["curves"].append((f"{s.label} | {k}", r[0], r[1]))
+                        ln = ax.plot(r[0], r[1], **line_kw(s, opts, lw=opts["line_width"] * 0.8))
+                        _rec(pdata, ln, f"{s.label} | {k}", r[0], r[1])
                 if not got:
                     missing.append(f"{s.label} 第 {c} 圈")
             ax.set_title(cycle_title(opts, c))

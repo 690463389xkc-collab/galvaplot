@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import traceback
 
-from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QProcess, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit,
                                QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
+from .. import origin_export as OX
 from ..plotting import figures as F
 from ..plotting.export import export_xlsx
 
@@ -117,6 +119,13 @@ class PlotPanel(QWidget):
         self.data_btn.setToolTip("把这张图的数据和每个电池的逐圈数据导出为 Excel（可直接导入 Origin）")
         self.all_btn = QPushButton("一键导出全部")
         self.all_btn.setToolTip("按当前设置把 4 种图（PNG + SVG）和数据一次性保存到一个文件夹")
+        self.origin_btn = QPushButton("导出到 Origin…")
+        self.origin_btn.setToolTip("用这台电脑上的 Origin 生成项目文件（.opju）：每个子图一个工作表和一张图，\n"
+                                   "颜色、线型、坐标范围和图例与预览一致。需要 Origin 2021 或更新版本，约 10–30 秒")
+        self.origin_btn.clicked.connect(self.export_origin)
+        self.has_origin = OX.origin_installed()          # Windows + Origin 2021+ only
+        self.origin_btn.setVisible(self.has_origin)
+        self._origin_proc = None
         self.copy_btn.clicked.connect(self.copy_image)
         self.save_btn.clicked.connect(self.save_image)
         self.data_btn.clicked.connect(self.export_data)
@@ -166,7 +175,7 @@ class PlotPanel(QWidget):
         self.notes.setMinimumWidth(120)
         bottom = QHBoxLayout()
         bottom.addWidget(self.notes, 1)
-        for b in (self.copy_btn, self.data_btn, self.all_btn, self.save_btn):
+        for b in (self.copy_btn, self.data_btn, self.origin_btn, self.all_btn, self.save_btn):
             bottom.addWidget(b)
         lay.addLayout(bottom)
 
@@ -476,6 +485,7 @@ class PlotPanel(QWidget):
     def _update_enabled(self, has=False):
         for b in (self.copy_btn, self.save_btn, self.data_btn, self.all_btn):
             b.setEnabled(has)
+        self.origin_btn.setEnabled(has and self._origin_proc is None)
 
     def redraw(self):
         series = self.get_series()
@@ -701,6 +711,9 @@ class PlotPanel(QWidget):
         m.addAction("复制整张图片" if multi else "复制图片", self.copy_image)
         m.addAction("保存图片…", self.save_image)
         m.addAction("导出全部数据（Excel）…", self.export_data)
+        if self.has_origin:
+            a = m.addAction("导出到 Origin（.opju）…", self.export_origin)
+            a.setEnabled(self._origin_proc is None)
         m.addSeparator()
         m.addAction("更多设置（坐标范围、字号、图例…）", self._show_more)
         return m
@@ -759,6 +772,55 @@ class PlotPanel(QWidget):
             self.message.emit(f"导出失败：{e}")
             return
         self.message.emit(f"已导出：{path}")
+
+    def export_origin(self):
+        """Origin project of the current figure, made by Origin itself in a helper process."""
+        if not self.result or not self.result.panels or self._origin_proc is not None:
+            return
+        path, _ = self._ask_path("导出到 Origin", FILE_STEM[self.kind] + ".opju", "Origin 项目 (*.opju)")
+        if not path:
+            return
+        if not path.lower().endswith(".opju"):
+            path += ".opju"
+        tmp = tempfile.mkdtemp(prefix="galvaplot_origin_")
+        job = os.path.join(tmp, "job.json")
+        try:
+            OX.write_job(self.result, self.opts, job)
+        except Exception as e:
+            traceback.print_exc()
+            self.message.emit(f"导出失败：{e}")
+            return
+        cmd = OX.helper_command(job, path)
+        proc = QProcess(self)
+        proc.setProgram(cmd[0])
+        proc.setArguments(cmd[1:])
+        proc.finished.connect(lambda code, _status: self._origin_done(proc, code, job, path))
+        self._origin_proc = proc
+        self.origin_btn.setEnabled(False)
+        self.origin_btn.setText("正在生成…")
+        self.message.emit("正在用 Origin 生成项目（后台运行，约 10–30 秒）…")
+        proc.start()
+
+    def _origin_done(self, proc, code, job, path):
+        log = OX.read_log(job)
+        self._origin_proc = None
+        self.origin_btn.setText("导出到 Origin…")
+        self.origin_btn.setEnabled(bool(self.result))
+        proc.deleteLater()
+        for f in (job, OX.log_path(job)):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        try:
+            os.rmdir(os.path.dirname(job))
+        except OSError:
+            pass
+        if code == 0 and log.startswith("OK") and os.path.exists(path):
+            self.message.emit(f"已导出 Origin 项目：{path}")
+        else:
+            err = log.splitlines()[0] if log else f"Origin 没有完成（返回码 {code}）"
+            self.message.emit(f"导出到 Origin 失败：{err}")
 
     def export_all(self):
         series = self.get_series()

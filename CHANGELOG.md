@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 (2026-12-13)
+
+- Fix: when a cycle has two steps of the same kind with a rest between them (e.g. discharge to 3.4 V, rest, discharge on to 2 V), LAND keeps counting capacity in the second step instead of starting again at 0. GalvaPlot added the first step's capacity a second time, so the curve jumped along a straight line after the rest and the cycle capacity, energy and CE were too large. A step whose capacity continues from the previous step is now counted from 0. Checked on 229 local LAND/Neware files: only 7 changed, all in cycles like this (mostly CC charge split in two steps); everything else is identical.
+- Auto legend: a legend that covers a short piece of a curve now stays inside the plot; it moves below the plot only when it covers more than about a third of its width.
+- Windows with Origin 2021 or newer: "导出到 Origin…" writes the figure as an Origin project (.opju) with the data, colours, line styles, axis ranges and legend.
+
 ## 0.4.1 (2026-12-01)
 
 - Fix: the cycle fields (充放电曲线, 电压–时间, dQ/dV) silently kept only the first 30 cycles, so e.g. "1-48" stopped at cycle 30 with nothing said. All cycles asked for are now drawn (cycle numbers above 100000 are ignored as typos). Cycles that none of the loaded cells has are left out and named under the figure ("所有电池都没有这些圈：第 41–48 圈"), so colours and the legend run up to the last cycle that has data.

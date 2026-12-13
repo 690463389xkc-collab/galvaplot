@@ -20,7 +20,7 @@ a = Analysis(
     ["run_galvaplot.py"],
     pathex=[],
     datas=[("galvaplot/gui/icon.png", "galvaplot/gui"), (LICENSES, "third_party_licenses"), ("LICENSE", ".")],
-    hiddenimports=["openpyxl", "xlrd"],
+    hiddenimports=["openpyxl", "xlrd"] + (["originpro", "OriginExt"] if sys.platform == "win32" else []),
     excludes=excludes,
     noarchive=False,
 )

@@ -128,6 +128,31 @@ class TestCex(Tmp):
         b = A.cycle_table(c, "chg/dchg")[3]
         self.assertAlmostEqual(a["CE"] * b["CE"], 1e4, delta=1e-6)
 
+    def test_capacity_carried_over_a_rest(self):
+        """Discharge to 3.4 V, rest, discharge on: LAND keeps counting Q in the second
+        discharge step. It must not be added on top of the first step a second time."""
+        from galvaplot.model import assemble
+        t = np.arange(30, dtype=float) * 360                        # 0.1 h per point
+        I = np.r_[np.full(10, -1.0), np.zeros(10), np.full(10, -1.0)]
+        V = np.r_[np.linspace(3.5, 3.4, 10), np.linspace(3.45, 3.6, 10), np.linspace(3.55, 2.0, 10)]
+        Q = np.r_[np.arange(10) * 0.1, np.full(10, 0.9), 0.9 + np.arange(1, 11) * 0.1]
+        E = Q * 3.0
+        run = np.repeat([1, 2, 3], 10)
+        c = assemble("x", "test", t, V, I, Q, E, run, {1: 1, 2: 1, 3: 1},
+                     {1: "CC_DChg", 2: "Rest", 3: "CC_DChg"})
+        self.assertEqual([s.kind for s in c.steps], [DISCHARGE, REST, DISCHARGE])
+        self.assertAlmostEqual(c.steps[2].capacity_mAh, 1.0, places=5)
+        self.assertAlmostEqual(A.cycle_table(c)[0]["dchg_mAh"], 1.9, places=5)
+        self.assertAlmostEqual(A.cycle_table(c)[0]["dchg_mWh"], 5.7, places=4)
+        q, _ = A.profile(c, 1, DISCHARGE)
+        self.assertAlmostEqual(float(q[-1]), 1.9, places=5)
+        self.assertLess(float(np.diff(q).max()), 0.11)             # no jump at the rest
+        # a tester that restarts Q at 0 for each step still adds up the same way
+        Q2 = np.r_[np.arange(10) * 0.1, np.zeros(10), np.arange(1, 11) * 0.1]
+        c2 = assemble("x", "test", t, V, I, Q2, Q2 * 3.0, run, {1: 1, 2: 1, 3: 1},
+                      {1: "CC_DChg", 2: "Rest", 3: "CC_DChg"})
+        self.assertAlmostEqual(A.cycle_table(c2)[0]["dchg_mAh"], 1.9, places=5)
+
 
 def _export_rows(cell):
     """Per-point rows of a cell, as a LAND-like export would list them."""
@@ -372,6 +397,30 @@ class TestFigures(Tmp):
         r = F.build("profiles", self.series, dict(p_cycles="999"))
         self.assertTrue(any("没有这些圈" in n and "999" in n for n in r.notes))
 
+    def test_legend_overlap_measure(self):
+        from matplotlib.transforms import Bbox
+        box = Bbox.from_extents(0, 0, 10, 10)
+        seg = np.array([[-5.0, 5.0], [15.0, 5.0]])               # crosses the box: 10 px inside
+        self.assertAlmostEqual(F._curve_length_in_box(seg, box), 10.0)
+        self.assertEqual(F._curve_length_in_box(np.array([[20.0, 0], [30, 5]]), box), 0.0)
+        self.assertAlmostEqual(F._curve_length_in_box(np.array([[2.0, -1], [2, 4], [2, 20]]), box), 10.0)
+        # a short bump under the legend is tolerated, a plateau running through it is not
+        import matplotlib.pyplot as plt
+        for curve, small in (((0.97, 0.98, 0.99), (0.93, 0.97, 0.93)), ((0.3, 0.65, 1.0), (0.93, 0.93, 0.93))):
+            fig, ax = plt.subplots(figsize=(5, 4))
+            ax.plot([0, 1], [0.1, 0.1], color="k")
+            ax.plot(curve, small, color="k")
+            ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+            lg = ax.legend([plt.Line2D([], [], color="k")] * 2, ["Cycle 1", "Cycle 9"], loc="upper right")
+            v = F._legend_overlap(fig, ax, lg)
+            with self.subTest(curve=curve):
+                if curve[0] > 0.9:
+                    self.assertGreater(v, 0)
+                    self.assertLess(v, F.LEGEND_OVERLAP_MAX)
+                else:
+                    self.assertGreater(v, F.LEGEND_OVERLAP_MAX)
+            plt.close(fig)
+
     def test_more_than_30_cycles(self):
         # asked 1-48: every cycle a cell has is drawn (used to stop at 30 without a word)
         ser = self.series[:1]
@@ -516,6 +565,78 @@ class TestFigures(Tmp):
         tab = A.cycle_table(self.series[0].cell)
         self.assertAlmostEqual(rows[2][1], tab[0]["dchg_mAh"], places=9)
         self.assertEqual(sum(1 for n in wb.sheetnames if n.startswith("Cycles")), 4)
+
+
+class TestOriginExport(Tmp):
+    """Job for the Origin helper (the Origin side needs Windows + Origin; checked by hand in a VM)."""
+
+    def setUp(self):
+        cells = [load_file(p) for p in self.demo[:2]]
+        self.series = [F.Series(c, n, PALETTE[i], "solid" if i == 0 else "dashed", 12.5)
+                       for i, (c, n) in enumerate(zip(cells, ["A AlCl_{3}", "B"]))]
+
+    def test_text(self):
+        from galvaplot import origin_export as OX
+        self.assertEqual(OX.origin_text("Capacity (mAh g$^{-1}$)"), "Capacity (mAh g\\+(-1))")
+        self.assertEqual(OX.origin_text("A AlCl_{3}"), "A AlCl\\-(3)")
+        self.assertEqual(OX.origin_text(r"$\mathrm{Li^{+}}$ 5\$"), "Li\\+(+) 5$")
+        self.assertEqual(OX.split_units("Voltage (V)"), ("Voltage", "V"))
+        self.assertEqual(OX.split_units("Cycle number"), ("Cycle number", ""))
+
+    def test_job_keeps_styles_ranges_and_legend(self):
+        import json
+        from galvaplot import origin_export as OX
+        for kind, o in (("profiles", dict(p_cycles="1, 2")), ("profiles", dict(p_cycles="1-3", p_arrange="all")),
+                        ("cycling", dict(c_metrics=["dchg_cap", "CE"])), ("vt", dict(t_cycles="2")),
+                        ("dqdv", dict(d_cycles="2", d_arrange="all"))):
+            with self.subTest(kind=kind, o=o):
+                r = F.build(kind, self.series, o)
+                job = json.loads(json.dumps(OX.make_job(r, F.DEFAULTS | o)))     # must be plain JSON
+                self.assertEqual(len(job["panels"]), len(r.panels))
+                for p, rp, ax in zip(job["panels"], r.panels, r.axes):
+                    self.assertEqual(len(rp["styles"]), len(rp["curves"]))
+                    self.assertEqual(p["xlim"], list(ax.get_xlim()))
+                    for c in p["curves"]:
+                        self.assertEqual(len(c["x"]), len(c["y"]))
+                        self.assertRegex(c["color"], r"^#[0-9a-f]{6}$")
+                        self.assertIn(c["ls"], ("-", "--", ":", "-.", "none"))
+                self.assertTrue(job["legend"])
+                self.assertTrue(any(OX.legend_plots(p["curves"], job["legend"]) for p in job["panels"]))
+        # the dashed cell keeps its dashes, the solid one its solid line; cycling uses markers, hollow for dashed
+        r = F.build("cycling", self.series, dict(c_metrics=["dchg_cap"]))
+        cs = OX.make_job(r, F.DEFAULTS)["panels"][0]["curves"]
+        self.assertEqual([c["marker"] for c in cs], ["o", "o"])
+        self.assertEqual([c["filled"] for c in cs], [True, False])
+        r = F.build("profiles", self.series, dict(p_cycles="2"))
+        cs = OX.make_job(r, F.DEFAULTS)["panels"][0]["curves"]
+        self.assertEqual({c["ls"] for c in cs if c["name"].startswith("B")}, {"--"})
+        self.assertEqual({c["ls"] for c in cs if c["name"].startswith("A")}, {"-"})
+
+    def test_legend_matching(self):
+        from galvaplot import origin_export as OX
+        curves = [dict(color="#111111", ls="-", marker=""), dict(color="#222222", ls="--", marker=""),
+                  dict(color="#222222", ls="-", marker="")]
+        entries = [dict(text="b solid", color="#222222", ls="-", marker=""),
+                   dict(text="a", color="#111111", ls=":", marker=""),          # colour only
+                   dict(text="none", color="#999999", ls="-", marker="")]       # no such curve: left out
+        self.assertEqual(OX.legend_plots(curves, entries), [(3, "b solid"), (1, "a")])
+
+    def test_helper_process_reports_errors(self):
+        from galvaplot import origin_export as OX
+        self.assertEqual(OX.helper_command("j.json", "o.opju")[-3:], ["galvaplot.origin_export", "j.json", "o.opju"])
+        if sys.platform != "win32":
+            self.assertFalse(OX.origin_installed())
+        job = os.path.join(self.dir, "job.json")
+        r = F.build("profiles", self.series, {})
+        OX.write_job(r, F.DEFAULTS, job)
+        try:
+            import originpro  # noqa: F401
+            have = True
+        except Exception:
+            have = False
+        if not have:     # no Origin here: the helper fails cleanly and says why
+            self.assertEqual(OX.run_job_file(job, os.path.join(self.dir, "x.opju")), 1)
+            self.assertTrue(OX.read_log(job).startswith("ERROR"))
 
 
 class TestUpdates(unittest.TestCase):

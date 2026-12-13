@@ -127,6 +127,15 @@ def _integrate(y: np.ndarray, t: np.ndarray) -> np.ndarray:
     return np.r_[0.0, np.cumsum(inc)]
 
 
+def _carries_on(first, prev_last) -> bool:
+    """Does a step's first accumulated value continue from the previous step's last one
+    (instead of starting again near 0)?"""
+    first, prev_last = abs(float(first)), abs(float(prev_last))
+    if not (np.isfinite(first) and np.isfinite(prev_last)) or prev_last <= 0:
+        return False
+    return abs(first - prev_last) < first          # nearer to the previous end than to 0
+
+
 def assemble(path, source, t, V, I, Q, E, run_id, cycle_of_run, mode_of_run,
              start_time=None, warnings=None, info=None) -> CellData:
     """Build a CellData from per-point arrays.
@@ -150,8 +159,8 @@ def assemble(path, source, t, V, I, Q, E, run_id, cycle_of_run, mode_of_run,
     E = np.abs(np.asarray(E)) if E is not None else None
     bnd = np.flatnonzero(np.r_[True, run_id[1:] != run_id[:-1], True])
     scale = float(np.nanmax(np.abs(I))) if n else 0.0
-    Qout = np.zeros(n) if Q is None else Q
-    Eout = np.zeros(n) if E is None else E
+    Qout = np.zeros(n) if Q is None else Q.copy()      # Q itself stays raw: _carries_on compares raw values
+    Eout = np.zeros(n) if E is None else E.copy()
     steps = []
     for k, (a, b) in enumerate(zip(bnd[:-1], bnd[1:])):
         rid = run_id[a]
@@ -164,8 +173,14 @@ def assemble(path, source, t, V, I, Q, E, run_id, cycle_of_run, mode_of_run,
             warnings.append(f"工步 {k + 1}（{mode}）的电流方向与工步类型不一致，按工步类型处理")
         if Q is None or not np.isfinite(Qout[a:b]).all():
             Qout[a:b] = np.abs(_integrate(np.abs(I[a:b]), t[a:b]))
+        elif a > 0 and _carries_on(Q[a], Q[a - 1]):
+            # the tester kept counting from the previous step (LAND does this e.g. for
+            # discharge -> rest -> discharge in one cycle): make the step start at 0 again
+            Qout[a:b] = np.abs(Q[a:b] - Q[a - 1])
         if E is None or not np.isfinite(Eout[a:b]).all():
             Eout[a:b] = np.abs(_integrate(np.abs(V[a:b] * I[a:b]), t[a:b]))
+        elif a > 0 and _carries_on(E[a], E[a - 1]):
+            Eout[a:b] = np.abs(E[a:b] - E[a - 1])
         if kind == REST:
             cap, en = 0.0, 0.0
         else:
