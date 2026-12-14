@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1 (2026-12-14)
+
+- Fix (drawing): curves are thinned to ~4000 points before drawing, spread along the curve's length. With noisy cycling (e.g. Na‖Na cells with large voltage jitter) almost all points went to the noise, and a long smooth stretch such as the opening rest got one point, so it was drawn as a straight line from t=0 to the first cycling point. Half of the points are now spread evenly along x. On 203 local files the largest straight segment not in the data went from 20% of the time axis to 0.1%. Data, Excel export and calculations were never affected.
+
 ## 0.5.0 (2026-12-13)
 
 - Fix: when a cycle has two steps of the same kind with a rest between them (e.g. discharge to 3.4 V, rest, discharge on to 2 V), LAND keeps counting capacity in the second step instead of starting again at 0. GalvaPlot added the first step's capacity a second time, so the curve jumped along a straight line after the rest and the cycle capacity, energy and CE were too large. A step whose capacity continues from the previous step is now counted from 0. Checked on 229 local LAND/Neware files: only 7 changed, all in cycles like this (mostly CC charge split in two steps); everything else is identical.

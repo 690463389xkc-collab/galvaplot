@@ -421,6 +421,19 @@ class TestFigures(Tmp):
                     self.assertGreater(v, F.LEGEND_OVERLAP_MAX)
             plt.close(fig)
 
+    def test_decimate_keeps_smooth_stretch_before_noise(self):
+        """A long smooth rest followed by noisy cycling must keep points in the rest
+        (it was drawn as one straight line from t=0 to the first cycling point)."""
+        rng = np.random.default_rng(0)
+        t = np.arange(200000, dtype=float)
+        v = np.r_[np.linspace(0.06, 0.0, 20000), rng.uniform(-0.15, 0.15, 180000)]
+        x, y = A.decimate(t, v, 4000)
+        self.assertLessEqual(len(x), 4004)
+        self.assertGreater(int((x < 20000).sum()), 100)
+        self.assertLess(float(np.diff(x).max()), 0.01 * t[-1])
+        self.assertIn(v.min(), y)
+        self.assertIn(v.max(), y)
+
     def test_more_than_30_cycles(self):
         # asked 1-48: every cycle a cell has is drawn (used to stop at 30 without a word)
         ser = self.series[:1]

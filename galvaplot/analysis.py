@@ -156,10 +156,13 @@ def dqdv(Q: np.ndarray, V: np.ndarray, dv: float = 0.005, smooth: int = 3):
 
 
 def decimate(x: np.ndarray, y: np.ndarray, n: int = 4000):
-    """Reduce a curve to about n points evenly spaced along its (normalised) length.
+    """Reduce a curve to about n points for drawing.
 
-    Sharp features (steps, spikes) cover a long path and keep their points;
-    long flat stretches are thinned. Purely cosmetic: used only for drawing.
+    Half of the points are spread evenly along the curve's (normalised) length, so
+    sharp features (steps, spikes) keep their points; the other half evenly along x,
+    so a long smooth stretch (e.g. a rest before noisy cycling) is not reduced to one
+    point and drawn as a straight line. The lowest and highest points are always kept.
+    Purely cosmetic: used only for drawing.
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -170,16 +173,19 @@ def decimate(x: np.ndarray, y: np.ndarray, n: int = 4000):
     sy = np.ptp(y[fy]) if fy.any() else 1.0
     sx = sx or 1.0
     sy = sy or 1.0
-    d = np.hypot(np.diff(x) / sx * 1.5, np.diff(y) / sy)
-    d = np.nan_to_num(d)
-    s = np.r_[0.0, np.cumsum(d)]
-    if s[-1] <= 0:
-        idx = np.linspace(0, len(x) - 1, n).astype(int)
-    else:
-        idx = np.searchsorted(s, np.linspace(0, s[-1], n))
-        idx = np.clip(idx, 0, len(x) - 1)
-        extra = [0, len(x) - 1]
-        if fy.any():
-            extra += [int(np.nanargmin(y)), int(np.nanargmax(y))]
-        idx = np.unique(np.r_[idx, extra])
+    dx = np.nan_to_num(np.abs(np.diff(x)) / sx)
+    dy = np.nan_to_num(np.abs(np.diff(y)) / sy)
+    extra = [0, len(x) - 1]
+    if fy.any():
+        extra += [int(np.nanargmin(y)), int(np.nanargmax(y))]
+    parts = [np.array(extra)]
+    half = n // 2
+    for d in (np.hypot(dx * 1.5, dy), dx):          # along the length, along x
+        s = np.r_[0.0, np.cumsum(d)]
+        if s[-1] > 0:
+            idx = np.searchsorted(s, np.linspace(0, s[-1], half))
+        else:
+            idx = np.linspace(0, len(x) - 1, half).astype(int)
+        parts.append(np.clip(idx, 0, len(x) - 1))
+    idx = np.unique(np.concatenate(parts))
     return x[idx], y[idx]
