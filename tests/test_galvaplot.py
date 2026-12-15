@@ -818,6 +818,89 @@ class TestPreviewMenu(Tmp):
         panel.close()
 
 
+@unittest.skipUnless(sys.platform == "darwin", "GUI check run locally (CI Linux has no display libraries)")
+class TestFilePanelCheckAll(Tmp):
+    def test_header_box_checks_all_then_none(self):
+        import time
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QPoint, QSettings, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from galvaplot.gui.file_panel import FilePanel
+        app = QApplication.instance() or QApplication([])
+        panel = FilePanel(QSettings(os.path.join(self.dir, "fp.ini"), QSettings.Format.IniFormat))
+        panel.resize(440, 330)
+        panel.show()
+        panel.add_paths(self.demo[:3])
+        for _ in range(200):
+            app.processEvents()
+            if not panel.is_loading():
+                break
+            time.sleep(0.02)
+        self.assertFalse(panel.is_loading())
+        hdr = panel.check_all
+        box = QPoint(hdr.sectionPosition(0) + hdr.sectionSize(0) // 2, hdr.height() // 2)
+        click = lambda: QTest.mouseClick(hdr.viewport(), Qt.MouseButton.LeftButton, pos=box)
+        self.assertEqual(hdr.state, Qt.CheckState.Checked)
+        panel.table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)      # one row unticked by hand
+        self.assertEqual(hdr.state, Qt.CheckState.PartiallyChecked)
+        self.assertEqual(len(panel.series()), 2)
+        click()                                                           # some shown -> all shown
+        self.assertEqual(len(panel.series()), 3)
+        self.assertEqual(hdr.state, Qt.CheckState.Checked)
+        click()                                                           # all shown -> none
+        self.assertEqual(panel.series(), [])
+        self.assertEqual(hdr.state, Qt.CheckState.Unchecked)
+        self.assertTrue(all(panel.table.item(r, 0).checkState() == Qt.CheckState.Unchecked for r in range(3)))
+        click()                                                           # none -> all
+        self.assertEqual(len(panel.series()), 3)
+        panel.close()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "GUI check run locally (CI Linux has no display libraries)")
+class TestColumnSplitter(Tmp):
+    def test_drag_is_remembered_and_double_click_resets(self):
+        import time
+        from unittest import mock
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QPoint, QSettings, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from galvaplot.gui import main_window as M
+        app = QApplication.instance() or QApplication([])
+        ini = os.path.join(self.dir, "mw.ini")
+        fake = lambda *a: QSettings(ini, QSettings.Format.IniFormat)        # never touch the user's settings
+
+        def window():
+            w = M.MainWindow()
+            w.resize(1280, 734)
+            w.show()
+            for _ in range(10):
+                app.processEvents()
+                time.sleep(0.02)
+            return w
+
+        with mock.patch.object(M, "QSettings", fake):
+            w = window()
+            h = w.split.handle(1)
+            c = QPoint(h.width() // 2, h.height() // 2)
+            left = w.split.sizes()[0]
+            QTest.mousePress(h, Qt.MouseButton.LeftButton, pos=c)
+            QTest.mouseMove(h, c + QPoint(50, 0))
+            QTest.mouseMove(h, c + QPoint(100, 0))
+            QTest.mouseRelease(h, Qt.MouseButton.LeftButton, pos=c + QPoint(100, 0))
+            app.processEvents()
+            dragged = w.split.sizes()
+            self.assertGreater(dragged[0], left + 50)
+            w.close()
+            w2 = window()
+            self.assertEqual(w2.split.sizes(), dragged)                       # remembered after restart
+            QTest.mouseDClick(w2.split.handle(1), Qt.MouseButton.LeftButton, pos=c)
+            app.processEvents()
+            self.assertEqual(w2.split.sizes()[0], left)                       # double-click: default widths
+            w2.close()
+
+
 def _ghostscript():
     gs = os.environ.get("GALVAPLOT_GS") or shutil.which("gs")
     return gs if gs and os.path.exists(gs) else None

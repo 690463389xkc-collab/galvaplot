@@ -77,6 +77,7 @@ QCheckBox::indicator, QTableView::indicator {{ width: 14px; height: 14px; border
 QCheckBox::indicator:hover, QTableView::indicator:hover {{ border-color: {ACCENT}; }}
 QCheckBox::indicator:checked, QTableView::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT};
     image: url(__CHECK__); }}
+QTableView::indicator:indeterminate {{ background: {ACCENT}; border-color: {ACCENT}; image: url(__DASH__); }}
 QCheckBox::indicator:disabled {{ background: #f0f1f3; border-color: #d5d9de; }}
 QCheckBox::indicator:checked:disabled {{ background: #9fb3cf; border-color: #9fb3cf; }}
 
@@ -149,6 +150,17 @@ def _arrow_images():
     path = os.path.join(d, "check.png")
     img.save(path)
     out["check"] = path.replace("\\", "/")
+    # white dash for half-checked ("some files shown") boxes
+    img = QImage(56, 56, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(pen)
+    p.drawLine(QPointF(15, 28), QPointF(41, 28))
+    p.end()
+    path = os.path.join(d, "dash.png")
+    img.save(path)
+    out["dash"] = path.replace("\\", "/")
     return out
 
 
@@ -173,7 +185,7 @@ def apply(app):
     try:
         a = _arrow_images()
         for key, name in (("__UP_OFF__", "up_off"), ("__DOWN_OFF__", "down_off"), ("__UP__", "up"),
-                          ("__DOWN__", "down"), ("__CHECK__", "check")):
+                          ("__DOWN__", "down"), ("__CHECK__", "check"), ("__DASH__", "dash")):
             qss = qss.replace(key, a[name])
     except OSError:      # no writable temp dir: drop the rules that need images
         qss = "\n".join(l for l in qss.splitlines() if "url(__" not in l)

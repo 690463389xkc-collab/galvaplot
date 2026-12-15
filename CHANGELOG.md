@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2 (2026-12-16)
+
+- File list: the "显示" column header is now a check box. Click it to show all files; when all are shown, click it to hide all. It shows a dash when only some files are shown.
+- The bar between the file list and the plot is now visible (blue while hovered) so it is clear it can be dragged to change the widths of the two columns. The widths are kept for the next start; double-click the bar for the default widths.
+- Fix (Windows installer): Setup refused to run on Windows 11 on Arm (e.g. Parallels on Apple-silicon Macs, Snapdragon laptops) with "This program does not support the version of Windows your computer is running". It now installs there; the app runs under x64 emulation. Checked with 0.5.1 in Parallels (Windows 11 Arm): the portable build's self-test passes and Origin 2021 export works.
+
 ## 0.5.1 (2026-12-14)
 
 - Fix (drawing): curves are thinned to ~4000 points before drawing, spread along the curve's length. With noisy cycling (e.g. Na‖Na cells with large voltage jitter) almost all points went to the noise, and a long smooth stretch such as the opening rest got one point, so it was drawn as a straight line from t=0 to the first cycling point. Half of the points are now spread evenly along x. On 203 local files the largest straight segment not in the data went from 20% of the time axis to 0.1%. Data, Excel export and calculations were never affected.

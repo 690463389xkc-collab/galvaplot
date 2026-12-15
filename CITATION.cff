@@ -4,8 +4,8 @@ title: "GalvaPlot: drag-and-drop plotting for battery test files (LAND .cex, New
 type: software
 authors:
   - alias: "690463389xkc-collab"
-version: "0.5.1"
-date-released: "2026-12-14"
+version: "0.5.2"
+date-released: "2026-12-16"
 license: MIT
 repository-code: "https://github.com/690463389xkc-collab/galvaplot"
 url: "https://github.com/690463389xkc-collab/galvaplot"

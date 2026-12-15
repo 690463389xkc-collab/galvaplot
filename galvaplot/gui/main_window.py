@@ -6,15 +6,59 @@ import os
 import time
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence, QPainter
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QProgressDialog,
-                               QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSplitter, QSplitterHandle, QVBoxLayout, QWidget)
 
 from .. import APP_TITLE, MAX_FILES, REPO, __version__
 from .. import self_update, updates
 from .file_panel import FilePanel
 from .plot_panel import PlotPanel
+
+class _Handle(QSplitterHandle):
+    """Splitter handle drawn as a short grey bar (blue while hovered or dragged), so it is
+    clear that the two columns can be resized; double-click puts the default widths back."""
+
+    def __init__(self, o, parent):
+        super().__init__(o, parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setToolTip("拖动调整左右宽度 · 双击恢复默认")
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hot = self.underMouse() or self.splitter().property("dragging")
+        p.setPen(Qt.PenStyle.NoPen)
+        if hot:
+            p.setBrush(QColor("#e3eaf4"))
+            p.drawRoundedRect(self.rect().adjusted(1, 0, -1, 0), 4, 4)
+        p.setBrush(QColor("#2f5f9e" if hot else "#b9c1cc"))
+        h = min(48, self.height() // 3)
+        p.drawRoundedRect((self.width() - 4) // 2, (self.height() - h) // 2, 4, h, 2, 2)
+
+    def mousePressEvent(self, e):
+        self.splitter().setProperty("dragging", True)
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self.splitter().setProperty("dragging", False)
+        super().mouseReleaseEvent(e)
+        self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        self.splitter().reset_sizes()
+
+
+class _Splitter(QSplitter):
+    DEFAULT = [450, 970]
+
+    def createHandle(self):
+        return _Handle(self.orientation(), self)
+
+    def reset_sizes(self):
+        self.setSizes(self.DEFAULT)
+
 
 HELP = f"""<h3>GalvaPlot {__version__} · 电池数据一键作图</h3>
 <p><b>用法</b>：把蓝电 <code>.cex</code> 或新威 <code>.ndax</code> 文件（最多 {MAX_FILES} 个，可以混用）拖进窗口 → 选图的类型 → 复制或保存。</p>
@@ -56,9 +100,9 @@ class MainWindow(QMainWindow):
         root.setObjectName("root")
         lay = QHBoxLayout(root)
         lay.setContentsMargins(12, 12, 12, 6)
-        split = QSplitter(Qt.Orientation.Horizontal)
+        split = self.split = _Splitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
-        split.setHandleWidth(10)
+        split.setHandleWidth(12)
         self.files = FilePanel(self.settings)
         self.files.setMinimumWidth(320)
         self.plot = PlotPanel(self.settings, self.files.series, self.files.is_loading)
@@ -66,7 +110,7 @@ class MainWindow(QMainWindow):
         split.addWidget(self.plot)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
-        split.setSizes([450, 970])
+        split.setSizes(_Splitter.DEFAULT)
         lay.addWidget(split)
         self.setCentralWidget(root)
 
@@ -107,6 +151,9 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         else:
             self.resize(1420, 880)
+        state = self.settings.value("split")        # column widths the user dragged last time
+        if state is not None:
+            split.restoreState(state)
 
     def show_message(self, text):
         self.statusBar().showMessage(text, 12000)
@@ -338,4 +385,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("split", self.split.saveState())
         super().closeEvent(e)

@@ -6,12 +6,12 @@ import json
 import os
 import tempfile
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRect, QRunnable, QSettings, QSize, Qt, QThreadPool, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QComboBox, QFileDialog, QFrame,
                                QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPushButton,
-                               QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QStackedWidget, QStyle, QStyleOptionViewItem, QTableWidget,
+                               QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from .. import MAX_FILES
 from ..plotting.figures import Series
@@ -67,6 +67,62 @@ def _swatch(color, size=16):
     p.drawRoundedRect(1, 1, size - 2, size - 2, 4, 4)
     p.end()
     return QIcon(pm)
+
+
+class _CheckAllHeader(QHeaderView):
+    """Horizontal header whose first section is a check box: shows whether all / some / none
+    of the rows are checked; clicking it checks all, or unchecks all when all are checked."""
+    toggled = Signal()
+
+    def __init__(self, table):
+        super().__init__(Qt.Orientation.Horizontal, table)
+        self.table = table
+        self.state = Qt.CheckState.Unchecked
+        self.setSectionsClickable(True)
+        self.setHighlightSections(False)
+
+    def set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.viewport().update()
+
+    def _indicator(self, rect):
+        # same place as the check boxes in the rows below
+        opt = QStyleOptionViewItem()
+        opt.rect = QRect(rect.left(), rect.top(), rect.width(), rect.height())
+        opt.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        opt.state |= QStyle.StateFlag.State_Enabled
+        return self.table.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, self.table), opt
+
+    def paintSection(self, painter, rect, logical):
+        painter.save()
+        super().paintSection(painter, rect, logical)
+        painter.restore()
+        if logical != 0 or not self.table.rowCount():
+            return
+        ind, opt = self._indicator(rect)
+        opt.rect = ind
+        opt.state |= {Qt.CheckState.Checked: QStyle.StateFlag.State_On,
+                      Qt.CheckState.PartiallyChecked: QStyle.StateFlag.State_NoChange}.get(
+                          self.state, QStyle.StateFlag.State_Off)
+        painter.save()
+        self.table.style().drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+                                         opt, painter, self.table)
+        painter.restore()
+
+    def mousePressEvent(self, e):
+        if self.logicalIndexAt(e.position().toPoint()) == 0:
+            if self.table.rowCount():
+                self.toggled.emit()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self.logicalIndexAt(e.position().toPoint()) == 0:
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
 
 
 class DropZone(QFrame):
@@ -159,7 +215,10 @@ class FilePanel(QWidget):
         pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(6)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["显示", "颜色", "线型", "名称", "质量 mg"])
+        self.check_all = _CheckAllHeader(self.table)
+        self.check_all.toggled.connect(self._toggle_all)
+        self.table.setHorizontalHeader(self.check_all)
+        self.table.setHorizontalHeaderLabels(["", "颜色", "线型", "名称", "质量 mg"])
         self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.setWordWrap(False)
         hh = self.table.horizontalHeader()
@@ -169,6 +228,7 @@ class FilePanel(QWidget):
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeaderItem(4).setToolTip("活性物质质量（mg），用于计算比容量 mAh/g；不需要可留空")
         self.table.horizontalHeaderItem(3).setToolTip(NAME_TIP)
+        self.table.horizontalHeaderItem(0).setToolTip("显示：点这里全选，全部选中时再点就全部取消")
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -339,6 +399,7 @@ class FilePanel(QWidget):
             mass.setToolTip(self._mass_tip(it))
             self.table.setItem(r, 4, mass)
         self._building = False
+        self._sync_check_all()
         self.count.setText(f"{len(self.items)} / {MAX_FILES}")
         self.stack.setCurrentIndex(1 if self.items else 0)
         self.small_drop.setVisible(len(self.items) < MAX_FILES)
@@ -401,6 +462,7 @@ class FilePanel(QWidget):
         it = self.items[r]
         if c == 0:
             it.visible = cell_item.checkState() == Qt.CheckState.Checked
+            self._sync_check_all()
         elif c == 3 and not it.loading:
             txt = cell_item.text().strip()
             it.label = txt or it.default
@@ -426,6 +488,21 @@ class FilePanel(QWidget):
         else:
             return
         self._remember(it)
+        self.changed.emit()
+
+    def _sync_check_all(self):
+        shown = sum(i.visible for i in self.items)
+        self.check_all.set_state(Qt.CheckState.Checked if self.items and shown == len(self.items) else
+                                 Qt.CheckState.PartiallyChecked if shown else Qt.CheckState.Unchecked)
+
+    def _toggle_all(self):
+        """Header check box: show every file, or hide every file when all are shown."""
+        if not self.items:
+            return
+        on = not all(i.visible for i in self.items)
+        for i in self.items:
+            i.visible = on
+        self._rebuild()
         self.changed.emit()
 
     def _context_menu(self, pos):
