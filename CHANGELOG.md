@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.3 (2026-12-25)
+
+- New bar between the options and the preview: drag it down for a higher "图下方注释" box (all lines visible) and up for a larger preview (the options are then covered row by row). When the preview cannot get smaller, the window gets higher. The height of the box is kept for the next start; double-click the bar for the default.
+- Axis ranges are now kept separately for each figure type. Before, one range was used for all, so a range typed for the charge/discharge curves (e.g. 0–4000 mAh/g) also applied to voltage–time and dQ/dV and could leave them empty, also in "一键导出全部". Existing ranges are kept for the figure type that was open last.
+- Fix: "X 范围" / "Y 范围" did nothing for the cycling figure. X now applies to all its sub-plots; Y is set per metric (choose the sub-plot in front of the Y fields), because capacity and efficiency have different units.
+- Fix: in a narrow window the bar between the file list and the plot could not be dragged, because both columns were already at their smallest width. The right column can now get narrower, and when that is not enough dragging the bar makes the window wider (to the right, at the screen edge to the left).
+- Fix: in a small window the bottom of the preview (legend, note under the figure) was cut off, because Qt ignored the height of the wrapped notes when it worked out the smallest window. The preview is now always scaled to the space it has, and the window cannot get smaller than its contents. Notes longer than 5 lines are shortened (whole text in the tooltip). Saved and copied figures were never affected.
+- While a bar is dragged the preview is scaled at once, so it is never cut off.
+- Fix: the text under "把电池数据文件拖到这里" was cut off at the top and bottom when it needed an extra line.
+
 ## 0.5.2 (2026-12-16)
 
 - File list: the "显示" column header is now a check box. Click it to show all files; when all are shown, click it to hide all. It shows a dash when only some files are shown.

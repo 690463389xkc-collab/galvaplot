@@ -818,6 +818,112 @@ class TestPreviewMenu(Tmp):
         panel.close()
 
 
+@unittest.skipUnless(sys.platform in ("darwin", "win32"), "GUI check (CI Linux has no display libraries)")
+class TestAxisRangesAndSmallWindow(Tmp):
+    def _panel(self, name, **saved):
+        import json
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        from galvaplot.gui.plot_panel import PlotPanel
+        self.app = QApplication.instance() or QApplication([])
+        settings = QSettings(os.path.join(self.dir, name), QSettings.Format.IniFormat)
+        if saved:
+            settings.setValue("opts", json.dumps(saved["opts"]))
+            settings.setValue("kind", saved["kind"])
+        cells = [load_file(p) for p in self.demo[:2]]
+        series = [F.Series(c, f"cell {i}", PALETTE[i], "solid", 2.0) for i, c in enumerate(cells)]
+        return PlotPanel(settings, lambda: series, lambda: False)
+
+    def _limits(self, panel):
+        panel.redraw()
+        return [(ax.get_xlim(), ax.get_ylim()) for ax in panel.result.axes]
+
+    def test_ranges_per_figure_type_and_metric(self):
+        p = self._panel("lim.ini")
+        x, y = p.limit_edits["x"], p.limit_edits["y"]
+        p.set_kind("cycling")
+        auto = self._limits(p)
+        x[0].setText("2"); x[1].setText("6")
+        p.y_metric.setCurrentIndex(p.y_metric.findData("dchg_cap"))
+        y[0].setText("0.5"); y[1].setText("9")
+        cap, ce = self._limits(p)
+        self.assertEqual(cap, ((2, 6), (0.5, 9)))
+        self.assertEqual(ce, ((2, 6), auto[1][1]))                 # the other sub-plot keeps its automatic y-range
+        p.y_metric.setCurrentIndex(p.y_metric.findData("CE"))
+        self.assertEqual([w.text() for w in y], ["", ""])
+        y[0].setText("90"); y[1].setText("nan")                    # not a number: ignored
+        self.assertEqual(self._limits(p)[1][1][0], 90)
+        self.assertEqual(self._limits(p)[0][1], (0.5, 9))
+        p.metric_boxes["dchg_cap"].setChecked(False)               # CE alone keeps its own range
+        self.assertEqual(self._limits(p), [((2, 6), (90, auto[1][1][1]))])
+        p.metric_boxes["dchg_cap"].setChecked(True)
+        for kind in ("profiles", "vt", "dqdv"):                    # the other figures are not touched
+            p.set_kind(kind)
+            self.assertEqual([w.text() for w in x + y], [""] * 4)
+            self.assertNotEqual(self._limits(p)[0][0], (2, 6))
+        p.set_kind("vt")
+        y[0].setText("2.5"); y[1].setText("4")
+        self.assertEqual(self._limits(p)[0][1], (2.5, 4))
+        q = self._panel("lim.ini")                                  # remembered after a restart
+        self.assertEqual([w.text() for w in q.limit_edits["y"]], ["2.5", "4"])
+        q.set_kind("cycling")
+        self.assertEqual([w.text() for w in q.limit_edits["x"] + q.limit_edits["y"]], ["2", "6", "0.5", "9"])
+        q._reset()
+        self.assertEqual(self._limits(q), auto)
+        q.more_dlg.hide()
+
+    def test_ranges_saved_by_an_older_version(self):
+        old = dict(xmin=1.0, xmax=None, ymin=2.0, ymax=4.5)
+        p = self._panel("old1.ini", opts=old, kind="profiles")
+        self.assertEqual([w.text() for w in p.limit_edits["x"] + p.limit_edits["y"]], ["1", "", "2", "4.5"])
+        self.assertEqual(self._limits(p)[0][1], (2, 4.5))
+        p.set_kind("cycling")
+        self.assertEqual([w.text() for w in p.limit_edits["x"] + p.limit_edits["y"]], [""] * 4)
+        p = self._panel("old2.ini", opts=old, kind="cycling")
+        self.assertEqual(p.opts["limits"], {})
+
+    def test_preview_stays_inside_its_card(self):
+        import time
+        from unittest import mock
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        from galvaplot.gui import main_window as M
+        app = QApplication.instance() or QApplication([])
+        ini = os.path.join(self.dir, "small.ini")
+        with mock.patch.object(M, "QSettings", lambda *a: QSettings(ini, QSettings.Format.IniFormat)):
+            w = M.MainWindow()
+        w.resize(700, 400)                                          # far too small: must end at a usable size
+        w.show()
+        w.files.add_paths(self.demo)
+        w.plot._set("footnote", "line 1\nline 2\nline 3\nline 4\nline 5")
+
+        def settle():
+            idle = 0
+            for _ in range(500):
+                app.processEvents()
+                time.sleep(0.01)
+                busy = w.files.is_loading() or w.plot._redraw_timer.isActive() or w.plot._render_timer.isActive()
+                idle = 0 if busy else idle + 1
+                if idle > 10:                                       # the window may grow and render again
+                    break
+        w.plot._set("cap_unit", "mAh/g")                            # no mass: one long note per file
+        for kind in ("profiles", "cycling", "vt", "dqdv"):
+            w.plot.set_kind(kind)
+            settle()
+            view = w.plot.preview
+            pm = view.pixmap()
+            self.assertGreaterEqual(view.height(), view.minimumHeight(), kind)
+            self.assertLessEqual(view.geometry().bottom(), view.parentWidget().height(), kind)
+            self.assertLessEqual(pm.height() / pm.devicePixelRatio(), view.height(), kind)
+            self.assertLessEqual(pm.width() / pm.devicePixelRatio(), view.width(), kind)
+            self.assertLess(w.height(), 720, kind)                  # long notes must not push the window off the screen
+        self.assertTrue(w.plot.notes.text().endswith("…"))
+        self.assertIn("没有填写活性物质质量", w.plot.notes.toolTip())
+        w.close()
+
+
 @unittest.skipUnless(sys.platform == "darwin", "GUI check run locally (CI Linux has no display libraries)")
 class TestFilePanelCheckAll(Tmp):
     def test_header_box_checks_all_then_none(self):
@@ -857,7 +963,98 @@ class TestFilePanelCheckAll(Tmp):
         panel.close()
 
 
-@unittest.skipUnless(sys.platform == "darwin", "GUI check run locally (CI Linux has no display libraries)")
+@unittest.skipUnless(sys.platform in ("darwin", "win32"), "GUI check (CI Linux has no display libraries)")
+class TestHeightBar(Tmp):
+    def test_drag_between_options_and_preview(self):
+        import time
+        from unittest import mock
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QPoint, QSettings, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from galvaplot.gui import main_window as M
+        from galvaplot.gui import plot_panel as P
+        app = QApplication.instance() or QApplication([])
+        ini = os.path.join(self.dir, "bar.ini")
+
+        def spin():
+            for _ in range(8):
+                app.processEvents()
+                time.sleep(0.01)
+
+        def window(h):
+            w = M.MainWindow()
+            w.setStyleSheet("#card { border: 1px solid #ccc; }")           # the border counts for the height, as in the app
+            w.resize(1000, h)
+            w.show()
+            w.move(0, 60)
+            spin()
+            return w
+
+        def drag(w, *steps):
+            bar = w.plot.bar
+            start = bar.mapToGlobal(QPoint(bar.width() // 2, 6))
+            QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=bar.mapFromGlobal(start))
+            for dy in steps:
+                QTest.mouseMove(bar, bar.mapFromGlobal(start + QPoint(0, dy)))
+                spin()
+            QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=bar.mapFromGlobal(start + QPoint(0, steps[-1])))
+            spin()
+
+        with mock.patch.object(M, "QSettings", lambda *a: QSettings(ini, QSettings.Format.IniFormat)):
+            w = window(720)
+            p = w.plot
+            for kind in ("profiles", "cycling", "vt", "dqdv"):
+                p.set_kind(kind)
+                spin()
+                card, view = p.card.height(), p.preview.height()
+                self.assertEqual(p.foot.height(), P.FOOT, kind)
+                drag(w, 20, 60)                                            # down: higher notes box, smaller preview
+                self.assertEqual((p.foot.height(), p.card.height(), p.preview.height()),
+                                 (P.FOOT + 60, card + 60, view - 60), kind)
+                drag(w, -60)
+                self.assertEqual((p.foot.height(), p.preview.height()), (P.FOOT, view), kind)
+                drag(w, -54)                                               # up: the notes row is covered as a whole
+                self.assertFalse(p.foot_row.isVisible())
+                self.assertTrue(p.common_row.isVisible())
+                self.assertEqual(p.preview.height(), view + P.FOOT + 8, kind)
+                drag(w, -600)                                              # everything covered
+                self.assertFalse(p.card.isVisible())
+                self.assertGreaterEqual(p.preview.height(), view + card, kind)
+                drag(w, card)                                              # and back
+                self.assertTrue(p.foot_row.isVisible() and p.card.isVisible())
+                self.assertEqual(p.card.height(), card, kind)
+                p._bar_reset()
+                spin()
+                self.assertEqual((p.card.height(), p.preview.height()), (card, view), kind)
+            w.resize(1000, 300)                                            # lowest window: the preview cannot give way
+            spin()
+            low, foot = w.height(), p.foot.height()
+            slack = p.preview.height() - p.preview.minimumHeight()
+            with mock.patch.object(P, "free_screen", lambda win: (0, 10, 0, 50)):
+                drag(w, slack + 30, 400)
+            self.assertEqual(w.height(), low + 60)                         # 50 px down, 10 px up, then the screen is full
+            self.assertEqual(p.foot.height(), foot + slack + 60)
+            self.assertEqual(p.preview.height(), p.preview.minimumHeight())
+            high = p.foot.height()
+            w.close()
+            w2 = window(720)
+            self.assertEqual(w2.plot.foot.height(), high)                  # remembered after restart
+            w2.resize(1000, 300)
+            spin()
+            self.assertEqual(w2.height(), low)                             # but the box gives way in a low window
+            self.assertGreaterEqual(w2.plot.preview.height(), w2.plot.preview.minimumHeight())
+            QTest.mouseDClick(w2.plot.bar, Qt.MouseButton.LeftButton)
+            spin()
+            self.assertEqual(w2.plot.foot.height(), P.FOOT)                # double-click: default
+            w2.plot._reset()
+            spin()
+            self.assertEqual(w2.plot.mid.indexOf(w2.plot.card), 0)         # rebuilt options stay above the bar
+            w2.plot.more_dlg.close()
+            w2.close()
+
+
+@unittest.skipUnless(sys.platform in ("darwin", "win32"), "GUI check (CI Linux has no display libraries)")
 class TestColumnSplitter(Tmp):
     def test_drag_is_remembered_and_double_click_resets(self):
         import time
@@ -899,6 +1096,46 @@ class TestColumnSplitter(Tmp):
             app.processEvents()
             self.assertEqual(w2.split.sizes()[0], left)                       # double-click: default widths
             w2.close()
+
+    def test_drag_in_the_narrowest_window(self):
+        import time
+        from unittest import mock
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QPoint, QSettings, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QLabel
+        from galvaplot.gui import main_window as M
+        app = QApplication.instance() or QApplication([])
+        ini = os.path.join(self.dir, "narrow.ini")
+        with mock.patch.object(M, "QSettings", lambda *a: QSettings(ini, QSettings.Format.IniFormat)):
+            w = M.MainWindow()
+
+        def spin():
+            for _ in range(10):
+                app.processEvents()
+                time.sleep(0.01)
+        w.show()
+        w.move(0, 0)
+        w.resize(300, 300)                                                # ends at the smallest size
+        spin()
+        start, sizes = w.width(), w.split.sizes()
+        self.assertEqual(sizes[0], w.files.minimumWidth())
+        h = w.split.handle(1)
+        c = QPoint(h.width() // 2, h.height() // 2)
+        w.move(100, 0)
+        spin()
+        with mock.patch.object(M._Handle, "_screen_room", lambda self: (50, 80)):       # free: 50 px left, 80 px right
+            origin = h.mapToGlobal(c)
+            QTest.mousePress(h, Qt.MouseButton.LeftButton, pos=c)
+            for dx, grown, x in ((60, 60, 100), (100, 100, 80), (300, 130, 50), (0, 0, 100)):
+                QTest.mouseMove(h, h.mapFromGlobal(origin + QPoint(dx, 0)))
+                spin()
+                self.assertEqual((w.width(), w.x()), (start + grown, x))
+                self.assertEqual(w.split.sizes(), [sizes[0] + grown, sizes[1]])
+            QTest.mouseRelease(h, Qt.MouseButton.LeftButton, pos=c)
+        for lab in w.files.big_drop.findChildren(QLabel):                 # the hint text is not cut off
+            self.assertGreaterEqual(lab.height(), lab.heightForWidth(lab.width()), lab.text())
+        w.close()
 
 
 def _ghostscript():

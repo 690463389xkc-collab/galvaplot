@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import traceback
 
-from PySide6.QtCore import QProcess, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QProcess, QRect, QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 from .. import origin_export as OX
 from ..plotting import figures as F
 from ..plotting.export import export_xlsx
+from .bar import HeightBar, free_screen
 
 KINDS = [("profiles", "充放电曲线"), ("cycling", "循环性能"), ("vt", "电压–时间"), ("dqdv", "dQ/dV")]
 FILE_STEM = {"profiles": "voltage_profiles", "cycling": "cycling", "vt": "voltage_time", "dqdv": "dQdV"}
@@ -22,14 +24,19 @@ CAP_UNITS = [("mAh", "mAh"), ("mAh/g（比容量）", "mAh/g"), ("mAh/cm²（面
              ("%（相对参考圈）", "%")]
 
 
+NARROW = 74          # smallest width of the cycle-number fields (px)
+FOOT, FOOT_MIN = 46, 28      # height of the "图下方注释" box: normal (2 lines), smallest (1 line)
+
+
 def _flt(text):
     t = (text or "").strip().replace(",", ".")
     if not t:
         return None
     try:
-        return float(t)
+        v = float(t)
     except ValueError:
         return None
+    return v if math.isfinite(v) else None
 
 
 class PreviewLabel(QLabel):
@@ -40,11 +47,79 @@ class PreviewLabel(QLabel):
         self.setObjectName("previewImg")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.setMinimumSize(320, 240)
+        self.setMinimumSize(320, 180)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.resized.emit()
+
+
+class _Foot(QPlainTextEdit):
+    """The "图下方注释" box: as high as the user dragged it, but back to two lines when the window is too low."""
+    def set_height(self, h):
+        self._h = h
+        self.setMinimumHeight(min(h, FOOT))
+        self.setMaximumHeight(h)
+        self.updateGeometry()
+
+    def sizeHint(self):
+        return QSize(super().sizeHint().width(), self._h)
+
+
+class _Line(QLineEdit):
+    """Entry field that is `width` wide but may get narrower in a narrow window."""
+    def __init__(self, text, width=None):
+        super().__init__(text)
+        self._w = width
+        if width:
+            self.setMaximumWidth(width)
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        return QSize(self._w, s.height()) if self._w else s
+
+    def minimumSizeHint(self):
+        s = super().minimumSizeHint()
+        return QSize(min(self._w, NARROW), s.height()) if self._w else s
+
+
+class NotesLabel(QLabel):
+    """Wrapped notes under the preview: at most MAX_LINES lines, the whole text is then in the tooltip."""
+    MAX_LINES = 5
+
+    def __init__(self):
+        super().__init__("")
+        self._full = ""
+        self.setObjectName("notes")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+        self.setMinimumWidth(120)
+
+    def set_notes(self, text):
+        self._full = text
+        self._fit()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def _fits(self, text):
+        fm = self.fontMetrics()
+        box = fm.boundingRect(QRect(0, 0, max(self.width(), 120), 100000), Qt.TextFlag.TextWordWrap, text)
+        return box.height() <= fm.lineSpacing() * self.MAX_LINES + 2
+
+    def _fit(self):
+        self.ensurePolished()
+        text = self._full
+        if not self._fits(text):
+            lo, hi = 0, len(text)
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                lo, hi = (mid, hi) if self._fits(text[:mid] + "…") else (lo, mid)
+            text = text[:lo] + "…"
+        self.setToolTip("" if text == self._full else self._full.replace("　·　", "\n"))
+        if text != self.text():
+            self.setText(text)
 
 
 ARRANGE_TIP = ("每圈一个子图：比较不同电池\n每个电池一个子图：比较同一电池的不同圈\n"
@@ -69,8 +144,8 @@ class PlotPanel(QWidget):
         self.is_loading = is_loading
         self.result = None
         self.series_cache = []
-        self.opts = dict(F.DEFAULTS)
-        self.opts["dpi"] = 300
+        self._pm = None                 # last sharp preview picture
+        self.opts = self._default_opts()
         try:
             saved = json.loads(settings.value("opts", "{}") or "{}")
             self.opts.update({k: v for k, v in saved.items() if k in self.opts})
@@ -79,6 +154,7 @@ class PlotPanel(QWidget):
         self.kind = settings.value("kind", "profiles")
         if self.kind not in dict(KINDS):
             self.kind = "profiles"
+        self._load_limits()
 
         self._redraw_timer = QTimer(self)
         self._redraw_timer.setSingleShot(True)
@@ -132,8 +208,22 @@ class PlotPanel(QWidget):
         self.all_btn.clicked.connect(self.export_all)
 
         # ---- options card
+        self._foot_h = FOOT
+        try:
+            self._foot_h = min(max(int(settings.value("notes_height", FOOT)), FOOT_MIN), 2000)
+        except (TypeError, ValueError):
+            pass
+        self._rows_hidden = 0           # rows of the options card covered by dragging the bar up (not kept for the next start)
         self.card = self._build_options()
-        lay.addWidget(self.card)
+        mid = self.mid = QVBoxLayout()
+        mid.setSpacing(0)
+        mid.addWidget(self.card)
+        self.bar = HeightBar("上下拖动：调整注释框和预览图的高度 · 双击恢复默认")
+        self.bar.pressed.connect(self._bar_pressed)
+        self.bar.dragged.connect(self._bar_dragged)
+        self.bar.released.connect(lambda: self.settings.setValue("notes_height", self._foot_h))
+        self.bar.reset.connect(self._bar_reset)
+        mid.addWidget(self.bar)
 
         # ---- preview
         # preview card: sub-plot switches (a, b, c ...) at the top left, figure below
@@ -163,16 +253,14 @@ class PlotPanel(QWidget):
         self.panel_bar.setVisible(False)
         pv.addWidget(self.panel_bar)
         self.preview = PreviewLabel()
-        self.preview.resized.connect(lambda: self._render_timer.start())
+        self.preview.resized.connect(self._preview_resized)
         self.preview.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.preview.customContextMenuRequested.connect(self._preview_menu)
         self.preview.setToolTip("右键：复制某个子图的数据或图片、只显示某个子图等")
         pv.addWidget(self.preview, 1)
-        lay.addWidget(card, 1)
-        self.notes = QLabel("")
-        self.notes.setObjectName("notes")
-        self.notes.setWordWrap(True)
-        self.notes.setMinimumWidth(120)
+        mid.addWidget(card, 1)
+        lay.addLayout(mid, 1)
+        self.notes = NotesLabel()
         bottom = QHBoxLayout()
         bottom.addWidget(self.notes, 1)
         for b in (self.copy_btn, self.data_btn, self.origin_btn, self.all_btn, self.save_btn):
@@ -181,6 +269,23 @@ class PlotPanel(QWidget):
 
         self.set_kind(self.kind)
         self._update_enabled()
+
+    def minimumSizeHint(self):
+        """Real minimum height at the current width.
+
+        Qt ignores how many lines the wrapped notes need when it works out the smallest window, so in a
+        small window the preview was squeezed below its minimum and the bottom of the figure was cut off.
+        """
+        s = super().minimumSizeHint()
+        lay = self.layout()
+        if lay is not None and lay.hasHeightForWidth():
+            s.setHeight(max(s.height(), lay.minimumHeightForWidth(max(self.width(), s.width()))))
+        return s
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if e.size().width() != e.oldSize().width():      # other line breaks in the notes: other minimum height
+            self.updateGeometry()
 
     def _build_options(self):
         card = QFrame()
@@ -193,10 +298,13 @@ class PlotPanel(QWidget):
         self.stack.addWidget(self._opts_cycling())
         self.stack.addWidget(self._opts_vt())
         self.stack.addWidget(self._opts_dqdv())
-        self.stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.stack.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)     # never squeezed
         cl.addWidget(self.stack)
 
-        common = QHBoxLayout()
+        self.common_row = QWidget()
+        self.common_row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        common = QHBoxLayout(self.common_row)
+        common.setContentsMargins(0, 0, 0, 0)
         self.unit_label = QLabel("容量单位")
         self.unit_label.setToolTip("mAh/g 需在左侧填质量；mAh/cm² 需在“更多设置”填面积；% 以参考圈放电容量为 100%")
         self.unit_combo = self._combo("cap_unit", CAP_UNITS)
@@ -206,9 +314,9 @@ class PlotPanel(QWidget):
         common.addWidget(QLabel("图中文字"))
         common.addWidget(self._combo("lang", [("English", "en"), ("中文", "zh")]))
         common.addStretch(1)
-        self.foot = QPlainTextEdit(self.opts.get("footnote") or "")
+        self.foot = _Foot(self.opts.get("footnote") or "")
         self.foot.setPlaceholderText("可写测试条件，例如：Cathode: NCM811; Electrolyte: 1 M LiPF_{6} in EC/DMC; 0.1 C, 25 °C（可换行）")
-        self.foot.setFixedHeight(46)
+        self.foot.set_height(self._foot_h)
         self.foot.setMinimumWidth(150)
         self.foot.setToolTip("显示在图的最下方，可换行。下标写 LiPF_{6}，上标写 Li^{+}")
         self.foot.textChanged.connect(lambda: self._set("footnote", self.foot.toPlainText()))
@@ -217,15 +325,17 @@ class PlotPanel(QWidget):
         self.more_btn.setToolTip("字号、尺寸、坐标范围、图例、库仑效率定义、参考圈、面积、分辨率")
         self.more_btn.clicked.connect(self._show_more)
         common.addWidget(self.more_btn)
-        cl.addLayout(common)
-        foot_row = QHBoxLayout()
+        cl.addWidget(self.common_row)
+        self.foot_row = QWidget()
+        foot_row = QHBoxLayout(self.foot_row)
+        foot_row.setContentsMargins(0, 0, 0, 0)
         foot_lab = QLabel("图下方注释")
         foot_lab.setToolTip(self.foot.toolTip())
         foot_row.addWidget(foot_lab)
         foot_row.addWidget(self.foot, 1)
-        cl.addLayout(foot_row)
+        cl.addWidget(self.foot_row)
 
-        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)   # never squeezed
+        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)      # only the notes box can give way
         self.more_dlg = QDialog(self)
         self.more_dlg.setWindowTitle("更多设置")
         dl = QVBoxLayout(self.more_dlg)
@@ -235,7 +345,116 @@ class PlotPanel(QWidget):
         dl.addWidget(tip)
         return card
 
+    # ------------------------------------------------------------ axis ranges (one set per figure type)
+    @staticmethod
+    def _default_opts():
+        o = dict(F.DEFAULTS)
+        o["dpi"] = 300
+        o["limits"] = {}         # {figure type: {"x": [low, high], "y": [low, high]}}; cycling: "y:<metric>"
+        return o
+
+    def _load_limits(self):
+        if not isinstance(self.opts["limits"], dict):
+            self.opts["limits"] = {}
+        old = [self.opts[k] for k in ("xmin", "xmax", "ymin", "ymax")]
+        if any(v is not None for v in old) and self.kind != "cycling":     # up to 0.5.2: one range for all figures
+            self.opts["limits"].setdefault(self.kind, {"x": old[:2], "y": old[2:]})
+        self.opts.update(xmin=None, xmax=None, ymin=None, ymax=None)
+
+    def _limit_key(self, axis):
+        if axis == "y" and self.kind == "cycling":
+            return "y:" + (self.y_metric.currentData() or "dchg_cap")
+        return axis
+
+    def _limit_row(self, axis, *before):
+        edits = []
+        for i in (0, 1):
+            w = QLineEdit()
+            w.setPlaceholderText("自动")
+            w.setFixedWidth(64)
+            w.setToolTip("只用于现在这种图；每种图各记各的范围，留空 = 自动")
+            w.textChanged.connect(lambda t, i=i: self._limit_edited(axis, i, t))
+            edits.append(w)
+        self.limit_edits[axis] = edits
+        return self._row(*before, edits[0], "–", edits[1])
+
+    def _limit_edited(self, axis, i, text):
+        d = self.opts["limits"].setdefault(self.kind, {})
+        pair = list(d.get(self._limit_key(axis)) or (None, None))
+        pair[i] = _flt(text)
+        d[self._limit_key(axis)] = pair
+        self._set("limits", self.opts["limits"])
+
+    def _sync_limits(self):
+        """Show the ranges of the current figure type (and, for cycling, of the chosen metric)."""
+        metrics = [m for m in self.opts["c_metrics"] if m in F.METRICS] if self.kind == "cycling" else []
+        if [self.y_metric.itemData(i) for i in range(self.y_metric.count())] != metrics:
+            now = self.y_metric.currentData()
+            self.y_metric.blockSignals(True)
+            self.y_metric.clear()
+            for m in metrics:
+                self.y_metric.addItem(F.METRIC_ZH_SHORT[m], m)
+            self.y_metric.setCurrentIndex(max(self.y_metric.findData(now), 0) if metrics else -1)
+            self.y_metric.blockSignals(False)
+        self.y_metric.setVisible(len(metrics) > 1)
+        d = self.opts["limits"].get(self.kind, {})
+        for axis, edits in self.limit_edits.items():
+            for w, v in zip(edits, d.get(self._limit_key(axis)) or (None, None)):
+                w.blockSignals(True)
+                w.setText("" if v is None else str(int(v)) if v == int(v) else repr(v))
+                w.blockSignals(False)
+
     # ------------------------------------------------------------ option widgets
+    # ------------------------------------------------------------ bar between the options and the preview
+    def _bar_pressed(self):
+        win = self.window()
+        _l, top, _r, bottom = free_screen(win)
+        self._drag = (0 if self.card.isHidden() else self.card.height(), self._foot_h, win.geometry(), top, bottom,
+                      max(self.preview.height() - self.preview.minimumHeight(), 0))
+
+    def _bar_dragged(self, dy):
+        """Down: higher notes box; when the preview cannot get smaller, the window gets higher (downwards, then upwards).
+        Up: lower notes box, then the rows of the options are covered one by one so that the preview gets their space."""
+        h0, foot0, g, top, bottom, slack = self._drag
+        extra = max(dy - slack, 0)
+        down = min(extra, bottom)
+        up = min(extra - down, top)
+        win = self.window()
+        geo = QRect(g.x(), g.y() - up, g.width(), g.height() + down + up)
+        if geo.height() > win.height():
+            win.setGeometry(geo)
+        self._set_card_height(h0 + min(dy, slack + down + up), foot0)
+        if geo != win.geometry():
+            win.setGeometry(geo)
+
+    def _bar_reset(self):
+        self._foot_h, self._rows_hidden = FOOT, 0
+        self._show_rows()
+        self.settings.remove("notes_height")
+
+    def _set_card_height(self, h, foot0):
+        lay = self.card.layout()
+        m, gap = lay.contentsMargins(), lay.spacing()
+
+        def high(w):
+            return max(w.sizeHint().height(), w.minimumSizeHint().height())
+        border = self.card.height() - self.card.contentsRect().height()
+        h2 = border + m.top() + high(self.stack) + m.bottom()  # options of this figure type only
+        h1 = h2 + gap + high(self.common_row)                  # ... and the row with the units
+        foot = h - h1 - gap
+        if foot >= FOOT_MIN:
+            self._foot_h, self._rows_hidden = foot, 0
+        else:                                                  # whole rows only, nothing cut in half
+            heights = [h1 + gap + FOOT_MIN, h1, h2, 0]
+            self._rows_hidden = min(range(4), key=lambda i: abs(heights[i] - h))
+            self._foot_h = foot0 if self._rows_hidden else FOOT_MIN
+        self._show_rows()
+
+    def _show_rows(self):
+        self.foot.set_height(self._foot_h)
+        for i, row in enumerate((self.foot_row, self.common_row, self.card)):
+            row.setVisible(self._rows_hidden <= i)
+
     def _set(self, key, value):
         self.opts[key] = value
         self.settings.setValue("opts", json.dumps(self.opts))
@@ -255,10 +474,8 @@ class PlotPanel(QWidget):
 
     def _line(self, key, placeholder, width=None, tip=None, as_float=False):
         v = self.opts.get(key)
-        w = QLineEdit("" if v is None else str(v))
+        w = _Line("" if v is None else str(v), width)
         w.setPlaceholderText(placeholder)
-        if width:
-            w.setFixedWidth(width)
         if tip:
             w.setToolTip(tip)
         if as_float:
@@ -356,6 +573,7 @@ class PlotPanel(QWidget):
         if not sel:
             self.message.emit("至少选一个指标")
         self._set("c_metrics", sel)
+        self._sync_limits()
 
     def _opts_vt(self):
         box = QWidget()
@@ -399,8 +617,11 @@ class PlotPanel(QWidget):
         g = QGridLayout(box)
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(6)
-        xr = self._row(self._line("xmin", "自动", 64, as_float=True), "–", self._line("xmax", "自动", 64, as_float=True))
-        yr = self._row(self._line("ymin", "自动", 64, as_float=True), "–", self._line("ymax", "自动", 64, as_float=True))
+        self.limit_edits = {}
+        self.y_metric = QComboBox()
+        self.y_metric.setToolTip("循环性能的每个子图单位不同：先选子图，再填它的 Y 范围")
+        self.y_metric.currentIndexChanged.connect(lambda _i: self._sync_limits())
+        xr, yr = self._limit_row("x"), self._limit_row("y", self.y_metric)
         pw, ph = self._dspin("panel_w_cm", 5, 40, 0.5, 1, " cm"), self._dspin("panel_h_cm", 4, 40, 0.5, 1, " cm")
         pw.setFixedWidth(90)
         ph.setFixedWidth(90)
@@ -444,15 +665,14 @@ class PlotPanel(QWidget):
 
     def _reset(self):
         self.settings.remove("opts")
-        self.opts = dict(F.DEFAULTS)
-        self.opts["dpi"] = 300
-        lay = self.layout()
-        idx = lay.indexOf(self.card)
+        self.opts = self._default_opts()
+        idx = self.mid.indexOf(self.card)
         old, old_dlg = self.card, self.more_dlg
         self.card = self._build_options()
         old_dlg.close()
         old_dlg.deleteLater()
-        lay.insertWidget(idx, self.card)
+        self.mid.insertWidget(idx, self.card)
+        self._rows_hidden = 0
         old.setParent(None)
         old.deleteLater()
         self.set_kind(self.kind)
@@ -477,6 +697,7 @@ class PlotPanel(QWidget):
         uses_cap = key in ("profiles", "cycling", "dqdv")
         self.unit_label.setEnabled(uses_cap)
         self.unit_combo.setEnabled(uses_cap)
+        self._sync_limits()
         self.schedule()
 
     def schedule(self):
@@ -497,7 +718,7 @@ class PlotPanel(QWidget):
             self.preview.setText("正在读取文件…" if self.is_loading() else
                                  "← 先把 .cex（蓝电）或 .ndax（新威）文件拖进来\n\n（或点左上角“示例数据”试一试）")
             self.preview.setStyleSheet("color: #8a93a0; font-size: 16px;")
-            self.notes.setText("")
+            self.notes.set_notes("")
             self.panel_bar.setVisible(False)
             return
         try:
@@ -520,13 +741,16 @@ class PlotPanel(QWidget):
             notes.insert(0, f"显示 {n_all - n_off} / {n_all} 个子图（复制、保存、导出的也是这几个，编号重新从 a 排）")
         if self.is_loading():
             notes.insert(0, "还有文件正在读取…")
-        self.notes.setText("　·　".join(notes))
+        self.notes.set_notes("　·　".join(notes))
         self._render_preview()
 
     # ------------------------------------------------------------ sub-plot switches
     def _opts_for(self, kind):
         o = dict(self.opts)
         o["hidden_panels"] = sorted(self.hidden[kind])
+        lim = self.opts["limits"].get(kind, {})
+        (o["xmin"], o["xmax"]), (o["ymin"], o["ymax"]) = (lim.get(a) or (None, None) for a in "xy")
+        o["c_ylim"] = {k[2:]: v for k, v in lim.items() if k.startswith("y:")}
         return o
 
     def _update_panel_bar(self, all_panels):
@@ -572,6 +796,14 @@ class PlotPanel(QWidget):
         self.hidden[self.kind].clear()
         self.schedule()
 
+    def _preview_resized(self):
+        """Scale the picture at once so that it is never cut off while dragging; a sharp one follows."""
+        pm = self._pm
+        if pm is not None and self.result is not None and not self.preview.pixmap().isNull():
+            size = (self.preview.size() - QSize(16, 16)).expandedTo(QSize(50, 50)) * pm.devicePixelRatio()
+            self.preview.setPixmap(pm.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self._render_timer.start()
+
     def _render_preview(self):
         if self.result is None:
             return
@@ -584,6 +816,7 @@ class PlotPanel(QWidget):
         img.loadFromData(F.render_png(self.result, dpi), "PNG")
         pm = QPixmap.fromImage(img)
         pm.setDevicePixelRatio(dpr)
+        self._pm = pm
         self.preview.setText("")
         self.preview.setPixmap(pm)
 

@@ -133,7 +133,6 @@ class DropZone(QFrame):
         self.setObjectName("dropzone")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         lay = QVBoxLayout(self)
-        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if big:
             icon = QLabel("⤓")
             icon.setStyleSheet("font-size: 40px; color: #8a97ab;")
@@ -145,8 +144,10 @@ class DropZone(QFrame):
             t2.setObjectName("muted")
             t2.setWordWrap(True)
             t2.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addStretch(1)        # not setAlignment(): that ignores the extra line the text needs when it wraps
             for w in (icon, t1, t2):
                 lay.addWidget(w)
+            lay.addStretch(1)
             self.setMinimumHeight(220)
         else:
             t = QLabel("＋ 拖入或点击添加文件")

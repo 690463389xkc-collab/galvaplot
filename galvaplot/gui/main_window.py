@@ -5,14 +5,15 @@ import html
 import os
 import time
 
-from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence, QPainter
+from PySide6.QtCore import QPoint, QRect, QSettings, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
                                QMainWindow, QMessageBox, QProgressDialog,
                                QPushButton, QScrollArea, QSplitter, QSplitterHandle, QVBoxLayout, QWidget)
 
 from .. import APP_TITLE, MAX_FILES, REPO, __version__
 from .. import self_update, updates
+from .bar import draw_bar, free_screen
 from .file_panel import FilePanel
 from .plot_panel import PlotPanel
 
@@ -26,20 +27,36 @@ class _Handle(QSplitterHandle):
         self.setToolTip("拖动调整左右宽度 · 双击恢复默认")
 
     def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        hot = self.underMouse() or self.splitter().property("dragging")
-        p.setPen(Qt.PenStyle.NoPen)
-        if hot:
-            p.setBrush(QColor("#e3eaf4"))
-            p.drawRoundedRect(self.rect().adjusted(1, 0, -1, 0), 4, 4)
-        p.setBrush(QColor("#2f5f9e" if hot else "#b9c1cc"))
-        h = min(48, self.height() // 3)
-        p.drawRoundedRect((self.width() - 4) // 2, (self.height() - h) // 2, 4, h, 2, 2)
+        draw_bar(self, self.underMouse() or self.splitter().property("dragging"))
 
     def mousePressEvent(self, e):
-        self.splitter().setProperty("dragging", True)
+        s, win = self.splitter(), self.window()
+        s.setProperty("dragging", True)
+        self._x0 = s.mapToGlobal(QPoint(0, 0)).x() + e.position().toPoint().x()     # mouse position of "left column = 0"
+        self._max0 = s.getRange(s.indexOf(self))[1]
+        self._geo0 = win.geometry()
+        self._room = self._screen_room()
         super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        """Like QSplitterHandle, but when the right column cannot get smaller the window gets wider, so the bar
+        can also be dragged in a narrow window: first to the right, then (at the screen edge) to the left."""
+        if not e.buttons() & Qt.MouseButton.LeftButton:
+            return
+        s, win, g = self.splitter(), self.window(), self._geo0
+        left = e.globalPosition().toPoint().x() - self._x0
+        extra = max(left - self._max0, 0)
+        right_by = min(extra, self._room[1])
+        left_by = min(extra - right_by, self._room[0])
+        geo = QRect(g.x() - left_by, win.geometry().y(), g.width() + left_by + right_by, win.height())
+        if geo != win.geometry():
+            win.setGeometry(geo)
+        s.moveSplitter(max(min(left, self._max0 + left_by + right_by), 0), s.indexOf(self))
+
+    def _screen_room(self):
+        """Free screen width to the left and to the right of the window."""
+        left, _top, right, _bottom = free_screen(self.window())
+        return left, right
 
     def mouseReleaseEvent(self, e):
         self.splitter().setProperty("dragging", False)
@@ -104,7 +121,7 @@ class MainWindow(QMainWindow):
         split.setChildrenCollapsible(False)
         split.setHandleWidth(12)
         self.files = FilePanel(self.settings)
-        self.files.setMinimumWidth(320)
+        self.files.setMinimumWidth(290)
         self.plot = PlotPanel(self.settings, self.files.series, self.files.is_loading)
         split.addWidget(self.files)
         split.addWidget(self.plot)

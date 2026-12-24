@@ -32,6 +32,7 @@ DEFAULTS = dict(
     p_cycles="1, 2, 5", p_show="both", p_arrange="by_cycle",
     # cycling
     c_metrics=["dchg_cap", "CE"], c_from=None, c_to=None,
+    c_ylim=None,                 # {metric: [low, high]}: every metric has its own unit, so its own y-range
     # voltage-time
     t_unit="h", t_arrange="overlay", t_cycles="", t_zero="cycle",
     # dQ/dV
@@ -697,6 +698,10 @@ def fig_cycling(series, opts):
         panels.append(pdata)
     if dropped:
         notes.append("已去掉可能未完成的最后一圈：" + "、".join(dropped) + "（可在“更多设置”里勾选保留）")
+    apply_limits(axes, opts, y=len(axes) == 1)       # one y-range cannot fit panels with different units
+    for ax, m in zip(axes, metrics):
+        lo, hi = (opts.get("c_ylim") or {}).get(m) or (None, None)
+        apply_limits([ax], {"ymin": lo, "ymax": hi}, x=False)
     handles = [legend_marker(s, opts) for s in series]
     labels = [rich(s.label) for s in series]
     finalize(fig, axes, handles, labels, opts, rows)
